@@ -1,0 +1,5 @@
+{
+  "statusFile": "%USERPROFILE%\\Documents\\my-jobs\\status.jsonl",
+  "jobs": ["morning-report", "nightly-backup"],
+  "recursiveDesktopLog": ""
+}

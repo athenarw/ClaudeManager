@@ -16,20 +16,23 @@
 
   Every agent and script row has an "Open chat" button that jumps to the chat running it:
     * VS Code extension  -> vscode://anthropic.claude-code/open?session=<id>   (the extension's own link)
-    * Claude desktop app -> raises the app and clicks that chat in the sidebar (Windows UI Automation);
-                            if the sidebar entry can't be found it just raises the app
+    * Claude desktop app -> raises the app and clicks that chat in the sidebar (Windows UI Automation), switching to
+                            the Code view first for Code sessions; Cowork tasks are matched by their --resume id.
+                            If the sidebar entry can't be found it just raises the app
     * Terminal / CLI     -> raises the terminal window hosting the agent
   Scripts open the chat of the agent that started them. Desktop helper processes and orphans have no chat.
 
   Light / dark theme: the "Dark mode" checkbox; the choice is remembered in %APPDATA%\ClaudeManager\settings.json
   (first run follows the Windows app theme).
 
-  Jobs panel (bottom of the window, "Show jobs" checkbox): the automated jobs' last runs from the shared status file
-  (Documents\claude-skills\data\status\jobs.local.jsonl, written by claude-skills\tools\heartbeat.py) and Recursive
-  Desktop's last run from its log, re-read every 30 s. Errors and stale runs are red; "not run today" is amber.
+  Jobs panel (bottom of the window, "Show jobs" checkbox): the last runs of your automated jobs, read from a JSON-lines
+  status file they append to, and optionally a Recursive Desktop log; re-read every 30 s. Errors and stale runs are red;
+  "not run today" is amber. Configure it in ClaudeManager.local.json next to the script (copy ClaudeManager.example.json).
 
   -List        print the table to the console and exit (no window)
   -Jobs        print the Jobs panel to the console and exit (no window)
+  -Sidebar     list the Claude desktop sidebar entries "Open chat" can click, and exit (for diagnosing it)
+  -Chats       list each agent's session-id environment variables and whether a desktop chat record matched, and exit
   -Screenshot  save a PNG of the window and exit (for testing)
   -Theme       Light|Dark: force the theme for this run (not saved)
   -TestToggle  with -Screenshot: also flip the theme and save a second PNG (for testing)
@@ -38,6 +41,8 @@
 param(
     [switch]$List,
     [switch]$Jobs,
+    [switch]$Sidebar,
+    [switch]$Chats,
     [string]$Screenshot,
     [ValidateSet('Light', 'Dark')][string]$Theme,
     [switch]$TestToggle,
@@ -68,6 +73,9 @@ $script:SessionIndex  = $null
 $script:SessionIndexAt = [datetime]::MinValue
 $script:SettingsDir   = Join-Path $env:APPDATA 'ClaudeManager'
 $script:SettingsPath  = Join-Path $script:SettingsDir 'settings.json'
+# Folder of the .ps1 (run directly) or of ClaudeManager.exe (which embeds the script): ClaudeManager.local.json lives here.
+$script:AppDir = if ($PSCommandPath) { Split-Path -Parent $PSCommandPath } else {
+    try { Split-Path -Parent ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) } catch { '' } }
 $script:Dark          = $false
 $script:Pal         = $null
 $script:Scale         = 1.0
@@ -519,10 +527,20 @@ function Get-DesktopSessionIndex {
     $roots.Add((Join-Path $env:APPDATA 'Claude\claude-code-sessions'))
     foreach ($d in @(Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA 'Claude-Data\*\claude-code-sessions') -Directory -ErrorAction SilentlyContinue)) { $roots.Add($d.FullName) }
     foreach ($d in @(Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA 'Packages\Claude_*\LocalCache\Roaming\Claude\claude-code-sessions') -Directory -ErrorAction SilentlyContinue)) { $roots.Add($d.FullName) }
+    # Cowork tasks keep the same local_<id>.json records in local-agent-mode-sessions\<account>\<org>\. Each task also has
+    # a working folder (outputs, uploads) under there, so the search depth is capped instead of recursing into them.
+    $roots.Add((Join-Path $env:APPDATA 'Claude\local-agent-mode-sessions'))
+    foreach ($d in @(Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA 'Claude-Data\*\local-agent-mode-sessions') -Directory -ErrorAction SilentlyContinue)) { $roots.Add($d.FullName) }
+    foreach ($d in @(Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA 'Packages\Claude_*\LocalCache\Roaming\Claude\local-agent-mode-sessions') -Directory -ErrorAction SilentlyContinue)) { $roots.Add($d.FullName) }
+    # The packaged (MSIX) app's %LOCALAPPDATA% is virtualised: what it calls AppData\Local\Claude-Data really lives in
+    # Packages\Claude_<id>\LocalCache\Local\Claude-Data, which an unpackaged process like this one has to name directly.
+    foreach ($sub in @('claude-code-sessions', 'local-agent-mode-sessions')) {
+        foreach ($d in @(Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA "Packages\Claude_*\LocalCache\Local\Claude-Data\*\$sub") -Directory -ErrorAction SilentlyContinue)) { $roots.Add($d.FullName) }
+    }
     $idx = @{}
     foreach ($r in $roots) {
         if (-not (Test-Path -LiteralPath $r)) { continue }
-        foreach ($f in @(Get-ChildItem -LiteralPath $r -Recurse -File -Filter 'local_*.json' -ErrorAction SilentlyContinue)) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $r -Recurse -Depth 3 -File -Filter 'local_*.json' -ErrorAction SilentlyContinue)) {
             $c = $script:SessionFiles[$f.FullName]
             if (-not $c -or $c.Stamp -ne $f.LastWriteTimeUtc.Ticks) {
                 try {
@@ -535,11 +553,14 @@ function Get-DesktopSessionIndex {
                         Cli      = [regex]::Match($text, '"cliSessionId"\s*:\s*"([^"]+)"').Groups[1].Value
                         Title    = [regex]::Unescape($title)
                         Archived = ([regex]::Match($text, '"isArchived"\s*:\s*(true|false)').Groups[1].Value -eq 'true')
+                        # which desktop view lists it: Code sessions and Cowork tasks have separate sidebars
+                        Mode     = $(if ($f.FullName -match '\\local-agent-mode-sessions\\') { 'Cowork' } else { 'Code' })
                     }
                     $script:SessionFiles[$f.FullName] = $c
                 } catch { continue }
             }
-            if ($c.Id) { $idx[$c.Id] = $c }
+            if ($c.Id)  { $idx[$c.Id] = $c }
+            if ($c.Cli -and -not $idx.ContainsKey($c.Cli)) { $idx[$c.Cli] = $c }   # agents may carry the CLI session id instead
         }
     }
     $script:SessionIndex = $idx
@@ -572,14 +593,18 @@ function Resolve-AgentChat {
         $short = if ($resume) { $resume.Substring(0, 8) } else { '' }
         return [pscustomobject]@{ Kind = 'vscode'; Id = $resume; Label = 'VS Code extension'; Title = $(if ($short) { "VS Code chat $short" } else { 'VS Code chat' }) }
     }
-    if ($e.Entry -match 'desktop' -or $e.Host -or $parentIsDesktop) {
-        $title = ''
-        if ($e.Host) {
-            $rec = (Get-DesktopSessionIndex)[$e.Host]
-            if ($rec) { $title = $rec.Title }
+    if ($e.Entry -match 'desktop' -or $e.Entry -eq 'local-agent' -or $e.Host -or $parentIsDesktop) {
+        $title = ''; $mode = ''; $id = $e.Host
+        # Code chats carry CLAUDE_CODE_HOST_SESSION_ID (= the record's sessionId). Cowork agents (entrypoint local-agent)
+        # carry none, so fall back to the --resume / --session-id on the command line (= the record's cliSessionId).
+        if (-not $id -and $resume) { $id = $resume }
+        if ($id) {
+            $rec = (Get-DesktopSessionIndex)[$id]
+            if ($rec) { $title = $rec.Title; $mode = $rec.Mode }
         }
-        if (-not $title) { $title = 'Claude Desktop chat' }
-        return [pscustomobject]@{ Kind = 'desktop'; Id = $e.Host; Label = 'Claude Desktop app'; Title = $title }
+        if (-not $mode -and $e.Entry -eq 'local-agent') { $mode = 'Cowork' }
+        if (-not $title) { $title = $(if ($mode -eq 'Cowork') { 'Cowork task' } else { 'Claude Desktop chat' }) }
+        return [pscustomobject]@{ Kind = 'desktop'; Id = $id; Label = 'Claude Desktop app'; Title = $title; Mode = $mode }
     }
     $label = 'Terminal / CLI'
     if ($e.Entry -match '^sdk' -or $cmd -match '--output-format\s+stream-json') { $label = 'SDK / headless' }
@@ -672,7 +697,8 @@ function Get-Scan {
             $rootPid  = [int]$rootProc.ProcessId
             $chat     = Resolve-AgentChat $rootProc $parentOf[$rootPid]
             $anc      = @(for ($k = $agentIdx + 1; $k -lt $chain.Count; $k++) { [int]$chain[$k].ProcessId })
-            if ($agentIdx -eq 0) { $kind = 'Claude Code'; $origin = $chat.Label }
+            # Cowork tasks run on the same agent engine; their desktop record (local-agent-mode-sessions) tells them apart
+            if ($agentIdx -eq 0) { $kind = $(if ($chat.Mode -eq 'Cowork') { 'Cowork' } else { 'Claude Code' }); $origin = $chat.Label }
             else                 { $kind = 'Script'; $origin = 'PID {0} - {1}' -f $rootPid, $chat.Label }
         } elseif ($deskIdx -ge 0) {
             $kind = 'Claude Desktop'
@@ -734,6 +760,7 @@ function Get-Scan {
             ChatKind   = $(if ($chat) { $chat.Kind } else { '' })
             ChatId     = $(if ($chat) { $chat.Id } else { '' })
             ChatTitle  = $(if ($chat) { $chat.Title } else { '' })
+            ChatMode   = $(if ($chat -and $chat.PSObject.Properties['Mode']) { $chat.Mode } else { '' })
             RootPid    = $rootPid
             Anc        = $anc
             Up         = @()
@@ -778,7 +805,7 @@ function Get-TreeOrder {
     foreach ($r in $rows) {
         $par = $null
         # agents are always top-level rows, even when the desktop app spawned them
-        if ($r.Kind -ne 'Claude Code') {
+        if ($r.Kind -ne 'Claude Code' -and $r.Kind -ne 'Cowork') {
             foreach ($u in $r.Up) { if ($set.ContainsKey($u)) { $par = $u; break } }
         }
         if ($null -ne $par) {
@@ -786,7 +813,7 @@ function Get-TreeOrder {
             $kids[$par].Add($r)
         } else { $roots.Add($r) }
     }
-    $rank = @{ 'Claude Code' = 0; 'Orphan' = 1; 'Claude Desktop' = 2; 'Script' = 3 }
+    $rank = @{ 'Claude Code' = 0; 'Cowork' = 0; 'Orphan' = 1; 'Claude Desktop' = 2; 'Script' = 3 }
     $ordered = New-Object 'System.Collections.Generic.List[object]'
     function Add-Node($Node, [int]$Depth) {
         $Node.Depth = $Depth
@@ -839,22 +866,26 @@ function Stop-ProcessRow {
 }
 
 # ---------------------------------------------------------------- job heartbeats (Jobs panel)
-# The automated jobs (news-digest, Orienteering, linear-sync) append one JSON line per start/end to a shared status file
-# written by claude-skills\tools\heartbeat.py; Recursive Desktop's own log gives its last run. Read-only here.
-# Paths default to Documents\claude-skills\... and Documents\recursive-desktop\...; settings.json may override them with
-# "statusFile" and "recursiveDesktopLog".
-function Get-JobPaths {
-    $docs   = [Environment]::GetFolderPath('MyDocuments')
-    $status = Join-Path $docs 'claude-skills\data\status\jobs.local.jsonl'
-    $rdLog  = Join-Path $docs 'recursive-desktop\layouts-private\logs\layout.log'
-    try {
-        if (Test-Path -LiteralPath $script:SettingsPath) {
-            $j = [IO.File]::ReadAllText($script:SettingsPath) | ConvertFrom-Json
-            if ($j.PSObject.Properties['statusFile'] -and $j.statusFile)                   { $status = [string]$j.statusFile }
-            if ($j.PSObject.Properties['recursiveDesktopLog'] -and $j.recursiveDesktopLog) { $rdLog  = [string]$j.recursiveDesktopLog }
-        }
-    } catch { }
-    return [pscustomobject]@{ Status = $status; RdLog = $rdLog }
+# Automated jobs append one JSON line per start/end to a shared status file, e.g.
+#   {"ts":"2026-01-01T08:00:00-08:00","job":"my-job","event":"end","status":"ok","source":"scheduled","summary":"...","counts":{"items":3}}
+# Optionally, a Recursive Desktop layout log gives that tool's last run. Read-only here.
+# Nothing is assumed about the machine: paths and job names come from ClaudeManager.local.json next to the script/exe
+# (gitignored; see ClaudeManager.example.json) or from %APPDATA%\ClaudeManager\settings.json; the local file wins.
+#   statusFile           path of the JSONL status file (environment variables such as %USERPROFILE% are expanded)
+#   jobs                 job names expected to run every day; default: every job seen in the status file
+#   recursiveDesktopLog  path of a Recursive Desktop layout.log; default: none (no row)
+function Get-JobConfig {
+    $cfg = @{ Status = ''; Jobs = @(); RdLog = '' }
+    foreach ($p in @($script:SettingsPath, (Join-Path $script:AppDir 'ClaudeManager.local.json'))) {
+        try {
+            if (-not $p -or -not (Test-Path -LiteralPath $p)) { continue }
+            $j = [IO.File]::ReadAllText($p) | ConvertFrom-Json
+            if ($j.PSObject.Properties['statusFile'] -and $j.statusFile)                   { $cfg.Status = [Environment]::ExpandEnvironmentVariables([string]$j.statusFile) }
+            if ($j.PSObject.Properties['jobs'] -and $j.jobs)                               { $cfg.Jobs   = @($j.jobs | ForEach-Object { [string]$_ }) }
+            if ($j.PSObject.Properties['recursiveDesktopLog'] -and $j.recursiveDesktopLog) { $cfg.RdLog  = [Environment]::ExpandEnvironmentVariables([string]$j.recursiveDesktopLog) }
+        } catch { }
+    }
+    return [pscustomobject]$cfg
 }
 
 # Reads a file another process may be appending to.
@@ -866,23 +897,29 @@ function Read-SharedText([string]$Path) {
 # One row per job: Today (ok | error | partial | skipped | running | stale | not run today), Last event, Detail, Level.
 # Level: bad (error, stale, RD problems), warn (partial, not run today, RD unfinished), ok.
 function Get-JobStatus {
-    $paths = Get-JobPaths
+    $paths = Get-JobConfig
     $now   = [DateTimeOffset]::Now
     $today = $now.LocalDateTime.Date
-    $names = @('news-digest', 'orienteering', 'linear-sync')
+    $names = @($paths.Jobs)
+    $seen  = New-Object 'System.Collections.Generic.List[string]'
     $last = @{}; $todays = @{}; $note = ''
-    if (Test-Path -LiteralPath $paths.Status) {
+    if (-not $paths.Status -and -not $paths.RdLog) {
+        $note = 'Jobs panel not configured: set "statusFile" in ClaudeManager.local.json (see ClaudeManager.example.json)'
+    } elseif (-not $paths.Status) {
+    } elseif (Test-Path -LiteralPath $paths.Status) {
         $text = ''
         try { $text = Read-SharedText $paths.Status } catch { $note = 'status file unreadable: ' + $_.Exception.Message }
         foreach ($line in ($text -split "`r?`n")) {
             if (-not $line.Trim()) { continue }
             try { $r = $line | ConvertFrom-Json; $t = [DateTimeOffset]::Parse([string]$r.ts) } catch { continue }
             $job = [string]$r.job
-            if ($names -notcontains $job) { continue }
+            if (-not $job -or ($names.Count -gt 0 -and $names -notcontains $job)) { continue }
+            if (-not $seen.Contains($job)) { $seen.Add($job) }
             $last[$job] = @{ R = $r; T = $t }
             if ($t.LocalDateTime.Date -eq $today) { $todays[$job] = @{ R = $r; T = $t } }
         }
     } else { $note = 'no status file yet (' + $paths.Status + ')' }
+    if ($names.Count -eq 0) { $names = @($seen) }
 
     $rows = New-Object 'System.Collections.Generic.List[object]'
     foreach ($job in $names) {
@@ -907,7 +944,7 @@ function Get-JobStatus {
 
     # Recursive Desktop: the last "Run:" or "Apply:" block of its log and the "Done" line that closes it (counts only).
     $rd = [pscustomobject]@{ Job = 'recursive-desktop'; Today = 'no log'; Last = ''; Detail = $paths.RdLog; Level = 'warn' }
-    if (Test-Path -LiteralPath $paths.RdLog) {
+    if ($paths.RdLog -and (Test-Path -LiteralPath $paths.RdLog)) {
         $head = $null; $done = $null
         try {
             foreach ($line in ((Read-SharedText $paths.RdLog) -split "`r?`n")) {
@@ -927,7 +964,7 @@ function Get-JobStatus {
             if (-not $ranToday -and $rd.Level -eq 'ok') { $rd.Today = 'ok (earlier day)' }
         } elseif ($rd.Today -eq 'no log') { $rd.Today = 'no run in log' }
     }
-    $rows.Add($rd)
+    if ($paths.RdLog) { $rows.Add($rd) }
     return [pscustomobject]@{ Rows = $rows.ToArray(); Note = $note; At = $now.LocalDateTime }
 }
 
@@ -949,32 +986,111 @@ function Get-DesktopWindowHandle {
     return [IntPtr]::Zero
 }
 
-# Clicks the chat's row in the desktop app's sidebar. The row is a Button named exactly like the chat title; the
-# folder-group header with the same name has an ExpandCollapse pattern and the page-header buttons have longer names,
-# so "exact name + Invoke, no ExpandCollapse, in the left part of the window" picks the sidebar row.
-function Invoke-SidebarSession {
-    param([IntPtr]$Hwnd, [string]$Title)
-    if (-not $Title) { return $false }
+# Sidebar candidates: clickable elements (button, list/tree item, link, data item) in the left part of the window.
+# Folder-group headers (ExpandCollapse, nothing to invoke or select) and narrow icon buttons are left out.
+function Get-SidebarRows {
+    param([IntPtr]$Hwnd)
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
     $AE   = [System.Windows.Automation.AutomationElement]
+    $CT   = [System.Windows.Automation.ControlType]
     $root = $AE::FromHandle($Hwnd)
     $win  = $root.Current.BoundingRectangle
-    $cond = New-Object System.Windows.Automation.AndCondition(
-        (New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $Title)),
-        (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))
-    for ($try = 0; $try -lt 4; $try++) {   # the app builds its accessibility tree lazily on first contact
-        foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) {
-            $o = $null
-            if ($el.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$o)) { continue }
-            if (-not $el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$o)) { continue }
-            $r = $el.Current.BoundingRectangle
-            if (($r.X - $win.X) -gt ($win.Width * 0.45) -or $r.Width -lt 120) { continue }
-            $o.Invoke()
-            return $true
+    $types = foreach ($t in @($CT::Button, $CT::ListItem, $CT::TreeItem, $CT::Hyperlink, $CT::DataItem, $CT::TabItem)) {
+        New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $t)
+    }
+    $cond = New-Object System.Windows.Automation.OrCondition([System.Windows.Automation.Condition[]]$types)
+    foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) {
+        $name = ([string]$el.Current.Name).Trim()
+        if (-not $name) { continue }
+        $r = $el.Current.BoundingRectangle
+        if ($r.IsEmpty -or ($r.X - $win.X) -gt ($win.Width * 0.45) -or $r.Width -lt 120) { continue }
+        $o = $null
+        $inv = $el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$o)
+        $sel = $el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$o)
+        $exp = $el.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$o)
+        if (-not $inv -and -not $sel) { continue }
+        [pscustomobject]@{ El = $el; Name = $name; Type = $el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''
+                           Invoke = $inv; Select = $sel; Group = $exp }
+    }
+}
+
+# Clicks the chat's row in the desktop app's sidebar. Best match first: name exactly the title, then a name that
+# starts with the title followed by a separator (newer app versions append status or time, e.g. "Title, 5m ago"),
+# then a name that contains the title. Folder-group headers with the same name are skipped.
+function Invoke-SidebarSession {
+    param([IntPtr]$Hwnd, [string]$Title, [int]$Tries = 4)
+    if (-not $Title) { return $false }
+    $want = $Title.Trim()
+    $esc  = [regex]::Escape($want)
+    for ($try = 0; $try -lt $Tries; $try++) {   # the app builds its accessibility tree lazily on first contact
+        $rows = @(Get-SidebarRows $Hwnd | Where-Object { -not $_.Group })
+        # sidebar rows read "<title> <status>", e.g. "My chat Done", "My chat Unread response", "My chat Done 4 new"
+        $statusRx = '\s+(Done|Idle|Running|Working|Thinking|Paused|Stopped|Error|Failed|Unread response|Needs (your )?input|Waiting( for [^,]+)?)(\s+\d+\s+new)?$'
+        $hit  = @($rows | Where-Object { $_.Name -ceq $want }) +
+                @($rows | Where-Object { ($_.Name -replace $statusRx, '') -ceq $want }) +
+                @($rows | Where-Object { ($_.Name -replace $statusRx, '') -eq $want }) +
+                @($rows | Where-Object { $_.Name -match ('^' + $esc + '(\s*[,.\-|:\u2013\u2014\u00b7(]|\s{2,}|\r|\n)') }) +
+                @($rows | Where-Object { $_.Name.IndexOf($want, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+        foreach ($h in $hit) {
+            try {
+                $o = $null
+                if ($h.El.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$o)) { try { $o.ScrollIntoView() } catch { } }
+                if ($h.Invoke) { [void]$h.El.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$o); $o.Invoke() }
+                else           { [void]$h.El.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$o); $o.Select() }
+                return $true
+            } catch { continue }
         }
         Start-Sleep -Milliseconds 600
     }
     return $false
+}
+
+# The desktop app's view switcher (Chat / Cowork / Code, or Home): elements anywhere in the window named exactly
+# like the view. Code sessions are only listed in the Code view's sidebar, Cowork tasks only in Home / Cowork.
+function Get-ViewSwitches {
+    param([IntPtr]$Hwnd, [string[]]$Names = @('Code', 'Cowork', 'Home', 'Chat'))
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $AE = [System.Windows.Automation.AutomationElement]
+    $root = $AE::FromHandle($Hwnd)
+    foreach ($n in $Names) {
+        $cond = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $n)
+        foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) {
+            $o = $null
+            $inv = $el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$o)
+            $sel = $el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$o)
+            if (-not $inv -and -not $sel) { continue }
+            [pscustomobject]@{ El = $el; Name = $n; Type = $el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''; Invoke = $inv; Select = $sel }
+        }
+    }
+}
+
+function Switch-DesktopView {
+    param([IntPtr]$Hwnd, [string]$View)
+    $aliases = @{ Code = @('Code'); Cowork = @('Cowork', 'Home') }
+    $names = if ($aliases.ContainsKey($View)) { $aliases[$View] } else { @($View) }
+    for ($try = 0; $try -lt 3; $try++) {
+        foreach ($s in @(Get-ViewSwitches $Hwnd $names)) {
+            try {
+                $o = $null
+                if ($s.Invoke) { [void]$s.El.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$o); $o.Invoke() }
+                else           { [void]$s.El.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$o); $o.Select() }
+                Start-Sleep -Milliseconds 800      # let the sidebar re-render for the new view
+                return $true
+            } catch { continue }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
+# -Sidebar: lists what the desktop app's sidebar exposes to UI Automation (to see why "Open chat" can't find a chat).
+function Show-Sidebar {
+    Initialize-UiTypes
+    $h = Get-DesktopWindowHandle
+    if ($h -eq [IntPtr]::Zero) { Write-Host 'The Claude desktop app has no open window.'; return }
+    Get-SidebarRows $h | Select-Object Type, Invoke, Select, Group, Name | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
+    Write-Host 'View switches:'
+    Get-ViewSwitches $h | Select-Object Type, Invoke, Select, Name | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
 }
 
 # The terminal an agent runs in is the nearest ancestor that owns a window (Windows Terminal, VS Code, ...). A classic
@@ -1013,7 +1129,16 @@ function Open-ChatTarget {
             $h = Get-DesktopWindowHandle
             if ($h -eq [IntPtr]::Zero) { return 'The Claude desktop app has no open window right now (is it minimised to the tray?).' }
             [ClaudeManager.UI.Native]::Focus($h)
-            if (Invoke-SidebarSession $h ([string]$Target.Title)) { return "Opened '$($Target.Title)' in Claude Desktop." }
+            if (Invoke-SidebarSession $h ([string]$Target.Title) 2) { return "Opened '$($Target.Title)' in Claude Desktop." }
+            # not in the current view's sidebar: switch to the view that lists it (Code unless it's a Cowork task)
+            $view = if ($Target.Mode) { [string]$Target.Mode } else { 'Code' }
+            if ($Target.Title -in @('Claude Desktop chat', 'Cowork task')) { }     # unknown chat: don't switch the user's view for nothing
+            elseif (Switch-DesktopView $h $view) {
+                if (Invoke-SidebarSession $h ([string]$Target.Title)) { return "Opened '$($Target.Title)' in Claude Desktop ($view view)." }
+            } elseif ($Target.Title -notin @('Claude Desktop chat', 'Cowork task')) {
+                return "Brought Claude Desktop forward, but couldn't switch it to the $view view, where '$($Target.Title)' is listed - switch there and click it."
+            }
+            if ($Target.Title -in @('Claude Desktop chat', 'Cowork task')) { return "Brought Claude Desktop forward, but couldn't tell which chat this agent belongs to (no title found for host session '$($Target.ChatId)')." }
             return "Brought Claude Desktop forward, but couldn't find '$($Target.Title)' in its sidebar - click it there (its folder may be collapsed)."
         }
         'terminal' { return (Show-TerminalFor ([int[]]@($Target.Anc))) }
@@ -1096,6 +1221,30 @@ function Show-ThemedDialog {
 }
 
 # ---------------------------------------------------------------- console mode
+# -Chats: for each agent, the session id it carries and whether a desktop record matched it (diagnoses blank chat names).
+function Show-Chats {
+    $scan = Get-Scan -InterpOrphans $false
+    $idx  = Get-DesktopSessionIndex
+    $recs = @($idx.Values | Sort-Object { $_.Id } -Unique)
+    Write-Host ('Desktop records found: {0} Code, {1} Cowork' -f @($recs | Where-Object { $_.Mode -eq 'Code' }).Count, @($recs | Where-Object { $_.Mode -eq 'Cowork' }).Count)
+    $names = [string[]]@('CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_HOST_SESSION_ID', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', 'CLAUDE_AGENT_SESSION_ID')
+    @($scan.Rows | Where-Object { $_.CanOpen }) | ForEach-Object {
+        $env = @{}
+        try { $env = [ClaudeManager.UI.ProcInfo]::ReadEnv([int]$_.Pid, $names) } catch { }
+        $vars = (@(foreach ($n in $names) { if ($env.ContainsKey($n)) { '{0}={1}' -f ($n -replace '^CLAUDE_(CODE_)?', ''), $env[$n] } }) -join '  ')
+        [pscustomobject]@{
+            PID     = $_.Pid
+            Kind    = $_.Kind
+            Chat    = $_.ChatKind
+            Title   = $_.ChatTitle
+            Matched = [bool]($_.ChatId -and $idx.ContainsKey([string]$_.ChatId))
+            EnvVars = $(if ($vars) { $vars } else { '(none readable)' })
+            # only id-shaped tokens from the command line (GUIDs, local_ ids), never the whole line
+            CmdIds  = (@([regex]::Matches([string]$_.Cmd, '(--[\w-]+[ =])?"?(local_)?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}') | ForEach-Object { $_.Value } | Select-Object -Unique) -join '  ')
+        }
+    } | Format-Table -AutoSize -Wrap | Out-String -Width 300 | Write-Host
+}
+
 function Show-List {
     [void](Get-Scan -InterpOrphans $false)
     Start-Sleep -Milliseconds 1000
@@ -1489,7 +1638,7 @@ function Start-Gui {
     function Start-OpenChat($row) {
         if (-not $row -or -not $row.CanOpen) { $stLabel.Text = 'That process has no chat to open.'; return }
         if ($script:ActAsync) { $stLabel.Text = 'Still opening the previous chat...'; return }
-        $target = @{ Kind = $row.ChatKind; ChatId = $row.ChatId; Title = $row.ChatTitle; Anc = @($row.Anc) }
+        $target = @{ Kind = $row.ChatKind; ChatId = $row.ChatId; Title = $row.ChatTitle; Mode = $row.ChatMode; Anc = @($row.Anc) }
         $ps = $script:ActPs
         $ps.Commands.Clear()
         [void]$ps.AddScript('param($t) Open-ChatTarget $t').AddArgument($target)
@@ -1534,7 +1683,7 @@ function Start-Gui {
             if ($t.Kind -eq 'Claude Desktop') {
                 $warn.Add('Ending part of the Claude desktop app can close the app and every session running inside it.')
             }
-            if ($t.Kind -eq 'Claude Code') {
+            if ($t.Kind -eq 'Claude Code' -or $t.Kind -eq 'Cowork') {
                 $warn.Add('Ending a Claude Code agent stops that session; anything it was doing is lost.')
             }
         }
@@ -1706,5 +1855,5 @@ function Start-Gui {
 # ---------------------------------------------------------------- entry point
 # (skipped when the file is dot-sourced or loaded as a library, so the functions above can be reused and tested)
 if (-not $global:ClaudeManagerLibraryOnly -and $MyInvocation.InvocationName -ne '.') {
-    if ($Jobs) { Show-Jobs } elseif ($List) { Show-List } else { Start-Gui }
+    if ($Jobs) { Show-Jobs } elseif ($Sidebar) { Show-Sidebar } elseif ($Chats) { Show-Chats } elseif ($List) { Show-List } else { Start-Gui }
 }
