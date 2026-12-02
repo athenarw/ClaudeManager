@@ -24,7 +24,12 @@
   Light / dark theme: the "Dark mode" checkbox; the choice is remembered in %APPDATA%\ClaudeManager\settings.json
   (first run follows the Windows app theme).
 
+  Jobs panel (bottom of the window, "Show jobs" checkbox): the automated jobs' last runs from the shared status file
+  (Documents\claude-skills\data\status\jobs.local.jsonl, written by claude-skills\tools\heartbeat.py) and Recursive
+  Desktop's last run from its log, re-read every 30 s. Errors and stale runs are red; "not run today" is amber.
+
   -List        print the table to the console and exit (no window)
+  -Jobs        print the Jobs panel to the console and exit (no window)
   -Screenshot  save a PNG of the window and exit (for testing)
   -Theme       Light|Dark: force the theme for this run (not saved)
   -TestToggle  with -Screenshot: also flip the theme and save a second PNG (for testing)
@@ -32,6 +37,7 @@
 [CmdletBinding()]
 param(
     [switch]$List,
+    [switch]$Jobs,
     [string]$Screenshot,
     [ValidateSet('Light', 'Dark')][string]$Theme,
     [switch]$TestToggle,
@@ -832,6 +838,105 @@ function Stop-ProcessRow {
     }
 }
 
+# ---------------------------------------------------------------- job heartbeats (Jobs panel)
+# The automated jobs (news-digest, Orienteering, linear-sync) append one JSON line per start/end to a shared status file
+# written by claude-skills\tools\heartbeat.py; Recursive Desktop's own log gives its last run. Read-only here.
+# Paths default to Documents\claude-skills\... and Documents\recursive-desktop\...; settings.json may override them with
+# "statusFile" and "recursiveDesktopLog".
+function Get-JobPaths {
+    $docs   = [Environment]::GetFolderPath('MyDocuments')
+    $status = Join-Path $docs 'claude-skills\data\status\jobs.local.jsonl'
+    $rdLog  = Join-Path $docs 'recursive-desktop\layouts-private\logs\layout.log'
+    try {
+        if (Test-Path -LiteralPath $script:SettingsPath) {
+            $j = [IO.File]::ReadAllText($script:SettingsPath) | ConvertFrom-Json
+            if ($j.PSObject.Properties['statusFile'] -and $j.statusFile)                   { $status = [string]$j.statusFile }
+            if ($j.PSObject.Properties['recursiveDesktopLog'] -and $j.recursiveDesktopLog) { $rdLog  = [string]$j.recursiveDesktopLog }
+        }
+    } catch { }
+    return [pscustomobject]@{ Status = $status; RdLog = $rdLog }
+}
+
+# Reads a file another process may be appending to.
+function Read-SharedText([string]$Path) {
+    $fs = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
+    try { return (New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)).ReadToEnd() } finally { $fs.Dispose() }
+}
+
+# One row per job: Today (ok | error | partial | skipped | running | stale | not run today), Last event, Detail, Level.
+# Level: bad (error, stale, RD problems), warn (partial, not run today, RD unfinished), ok.
+function Get-JobStatus {
+    $paths = Get-JobPaths
+    $now   = [DateTimeOffset]::Now
+    $today = $now.LocalDateTime.Date
+    $names = @('news-digest', 'orienteering', 'linear-sync')
+    $last = @{}; $todays = @{}; $note = ''
+    if (Test-Path -LiteralPath $paths.Status) {
+        $text = ''
+        try { $text = Read-SharedText $paths.Status } catch { $note = 'status file unreadable: ' + $_.Exception.Message }
+        foreach ($line in ($text -split "`r?`n")) {
+            if (-not $line.Trim()) { continue }
+            try { $r = $line | ConvertFrom-Json; $t = [DateTimeOffset]::Parse([string]$r.ts) } catch { continue }
+            $job = [string]$r.job
+            if ($names -notcontains $job) { continue }
+            $last[$job] = @{ R = $r; T = $t }
+            if ($t.LocalDateTime.Date -eq $today) { $todays[$job] = @{ R = $r; T = $t } }
+        }
+    } else { $note = 'no status file yet (' + $paths.Status + ')' }
+
+    $rows = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($job in $names) {
+        $state = 'not run today'; $level = 'warn'
+        $d = $todays[$job]
+        if ($d) {
+            if ([string]$d.R.event -eq 'end') { $state = [string]$d.R.status }
+            elseif (($now - $d.T).TotalHours -gt 2) { $state = 'stale' }
+            else { $state = 'running' }
+            switch ($state) { 'ok' { $level = 'ok' } 'skipped' { $level = 'ok' } 'running' { $level = 'ok' } 'partial' { $level = 'warn' } default { $level = 'bad' } }
+        }
+        $lastText = 'never'; $detail = ''
+        $l = $last[$job]
+        if ($l) {
+            $lastText = '{0:yyyy-MM-dd HH:mm}  {1} {2} ({3})' -f $l.T.LocalDateTime, $l.R.event, $l.R.status, $l.R.source
+            $counts = ''
+            if ($l.R.counts) { $counts = (@($l.R.counts.PSObject.Properties | ForEach-Object { '{0}={1}' -f $_.Name, $_.Value }) -join ' ') }
+            $detail = (@([string]$l.R.summary, $counts) | Where-Object { $_ }) -join '  |  '
+        }
+        $rows.Add([pscustomobject]@{ Job = $job; Today = $state; Last = $lastText; Detail = $detail; Level = $level })
+    }
+
+    # Recursive Desktop: the last "Run:" or "Apply:" block of its log and the "Done" line that closes it (counts only).
+    $rd = [pscustomobject]@{ Job = 'recursive-desktop'; Today = 'no log'; Last = ''; Detail = $paths.RdLog; Level = 'warn' }
+    if (Test-Path -LiteralPath $paths.RdLog) {
+        $head = $null; $done = $null
+        try {
+            foreach ($line in ((Read-SharedText $paths.RdLog) -split "`r?`n")) {
+                $m = [regex]::Match($line, '^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (Run|Apply): (\d+) app')
+                if ($m.Success) { $head = $m; $done = $null; continue }
+                $dm = [regex]::Match($line, '^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) Done(?: with (\d+) problem)?')
+                if ($dm.Success -and $head) { $done = $dm }
+            }
+        } catch { $rd.Today = 'log unreadable' }
+        if ($head) {
+            $rd.Last = '{0}  {1}, {2} apps' -f $head.Groups[1].Value, $head.Groups[2].Value.ToLower(), $head.Groups[3].Value
+            $ranToday = $false
+            try { $ranToday = ([datetime]::ParseExact($head.Groups[1].Value, 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture).Date -eq $today) } catch { }
+            if (-not $done)                   { $rd.Today = 'unfinished'; $rd.Detail = 'no Done line: still running, or it stopped early'; $rd.Level = 'warn' }
+            elseif ($done.Groups[2].Success)  { $rd.Today = 'problems'; $rd.Detail = '{0} problem(s); see layout.log' -f $done.Groups[2].Value; $rd.Level = 'bad' }
+            else                              { $rd.Today = 'ok'; $rd.Detail = 'finished ' + $done.Groups[1].Value; $rd.Level = 'ok' }
+            if (-not $ranToday -and $rd.Level -eq 'ok') { $rd.Today = 'ok (earlier day)' }
+        } elseif ($rd.Today -eq 'no log') { $rd.Today = 'no run in log' }
+    }
+    $rows.Add($rd)
+    return [pscustomobject]@{ Rows = $rows.ToArray(); Note = $note; At = $now.LocalDateTime }
+}
+
+function Show-Jobs {
+    $js = Get-JobStatus
+    $js.Rows | Select-Object Job, Today, Last, Detail | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
+    if ($js.Note) { Write-Host $js.Note }
+}
+
 # ---------------------------------------------------------------- open the chat behind a process
 # These run in a background (MTA) runspace: UI Automation must not be driven from the window's own UI thread.
 function Get-DesktopWindowHandle {
@@ -1148,7 +1253,17 @@ function Start-Gui {
     $miPid  = $menu.Items.Add('Copy PID')
     $lv.ContextMenuStrip = $menu
 
+    # ---- jobs panel (heartbeats of the automated jobs; see Get-JobStatus)
+    $jv = New-Object ClaudeManager.UI.ThemedListView
+    $jv.MultiSelect = $false; $jv.Dock = 'Bottom'; $jv.Height = Px 132; $jv.UseCompatibleStateImageBehavior = $false
+    $jcols = @(@('Job', 150, 'Left'), @('Today', 120, 'Left'), @('Last event', 260, 'Left'), @('Detail', 3000, 'Left'))
+    foreach ($c in $jcols) { $h = $jv.Columns.Add($c[0], (Px $c[1])); $h.TextAlign = $c[2] }
+    $chkJobs = New-Check 'Show jobs' $true
+    $chkJobs.Margin = New-Object System.Windows.Forms.Padding(12, 0, 0, 0)
+    $bar.Controls.Add($chkJobs)
+
     $form.Controls.Add($lv)
+    $form.Controls.Add($jv)
     $form.Controls.Add($status)
     $form.Controls.Add($bar)
 
@@ -1159,7 +1274,7 @@ function Start-Gui {
         $script:Pal = $t
         $form.BackColor = $t.Back; $form.ForeColor = $t.Fore
         $bar.BackColor = $t.Back; $bar.ForeColor = $t.Fore
-        foreach ($c in @($chkAuto, $chkTree, $chkOrph, $chkDark, $lblSec, $lblShow, $lblFind)) { $c.BackColor = $t.Back; $c.ForeColor = $t.Fore }
+        foreach ($c in @($chkAuto, $chkTree, $chkOrph, $chkDark, $chkJobs, $lblSec, $lblShow, $lblFind)) { $c.BackColor = $t.Back; $c.ForeColor = $t.Fore }
         foreach ($b in @($btnTree, $btnRefresh)) {
             $b.FlatAppearance.BorderColor = $t.ButtonBorder; $b.FlatAppearance.BorderSize = 1
             $b.BackColor = $t.ButtonBack; $b.ForeColor = $t.ButtonFore
@@ -1176,6 +1291,12 @@ function Start-Gui {
         $lv.GridColor = $t.Grid; $lv.SelBack = $t.SelBack; $lv.SelBackInactive = $t.SelBackInactive; $lv.SelFore = $t.SelFore
         $lv.ButtonBack = $t.LBack; $lv.ButtonFore = $t.LFore; $lv.ButtonBorder = $t.LBorder
         $lv.ButtonHover = $t.LHover; $lv.ButtonPressed = $t.LPressed
+        $jv.Dark = $dark
+        $jv.BackColor = $t.ListBack; $jv.ForeColor = $t.ListFore
+        $jv.HeaderBack = $t.HeaderBack; $jv.HeaderFore = $t.HeaderFore; $jv.HeaderLine = $t.HeaderLine
+        $jv.GridColor = $t.Grid; $jv.SelBack = $t.SelBack; $jv.SelBackInactive = $t.SelBackInactive; $jv.SelFore = $t.SelFore
+        $jv.ApplyTheme()
+        if ($script:LastJobs) { Show-JobsPanel }
 
         $status.BackColor = $t.Back; $stLabel.ForeColor = $t.Fore
         $status.Renderer = New-Object ClaudeManager.UI.ThemedRenderer($dark)
@@ -1300,6 +1421,34 @@ function Start-Gui {
         $old = @($rows | Where-Object { $_.Kind -ne 'Claude Desktop' -and $_.Uptime.TotalHours -ge 24 }).Count
         $stLabel.Text = '{0} shown of {1} Claude-related processes   |   CPU {2:N1}%   |   Memory {3:N0} MB   |   {4} agent/script processes running over 24 h   |   updated {5:HH:mm:ss}' -f `
             $rows.Count, $script:LastScan.Rows.Count, $cpuSum, $memSum, $old, $script:LastScan.At
+    }
+
+    # Jobs panel: two small file reads, fast enough for the UI thread. Re-read every 30 s, on Refresh and on F5.
+    function Show-JobsPanel {
+        $js = $script:LastJobs
+        if (-not $js) { return }
+        $t = $script:Pal
+        $jv.BeginUpdate()
+        try {
+            $jv.Items.Clear()
+            foreach ($r in $js.Rows) {
+                $item = [System.Windows.Forms.ListViewItem]::new([string[]]@($r.Job, $r.Today, $r.Last, $r.Detail))
+                $item.BackColor = $t.ListBack
+                $item.ForeColor = $(switch ($r.Level) { 'bad' { $t.RowOrphan } 'warn' { $t.RowLong } default { $t.ListFore } })
+                [void]$jv.Items.Add($item)
+            }
+            if ($js.Note) {
+                $item = [System.Windows.Forms.ListViewItem]::new([string[]]@('(status)', '', '', $js.Note))
+                $item.BackColor = $t.ListBack; $item.ForeColor = $t.RowDesktop
+                [void]$jv.Items.Add($item)
+            }
+        } finally { $jv.EndUpdate() }
+        $jv.Invalidate()
+    }
+    function Update-Jobs {
+        if (-not $chkJobs.Checked) { return }
+        try { $script:LastJobs = Get-JobStatus; Show-JobsPanel }
+        catch { $stLabel.Text = 'Jobs panel error: ' + $_.Exception.Message }
     }
 
     # Scans run in their own runspace: the WMI query + classification take ~0.5 s and must not freeze the window.
@@ -1459,10 +1608,14 @@ function Start-Gui {
         if ($script:LastUiError) { $stLabel.Text = 'Internal UI error (logged to %LOCALAPPDATA%\ClaudeManager\error.log): ' + $script:LastUiError; $script:LastUiError = $null }
     })
     $nud.Add_ValueChanged({ $timer.Interval = [int]($nud.Value * 1000) })
+    $jobTimer = New-Object System.Windows.Forms.Timer
+    $jobTimer.Interval = 30000
+    $jobTimer.Add_Tick({ Update-Jobs })
+    $chkJobs.Add_CheckedChanged({ $jv.Visible = $chkJobs.Checked; if ($chkJobs.Checked) { Update-Jobs } })
 
     $btnEnd.Add_Click({ Invoke-EndTask $false })
     $btnTree.Add_Click({ Invoke-EndTask $true })
-    $btnRefresh.Add_Click({ Update-View })
+    $btnRefresh.Add_Click({ Update-View; Update-Jobs })
     $miEnd.Add_Click({ Invoke-EndTask $false })
     $miTree.Add_Click({ Invoke-EndTask $true })
     $miOpen.Add_Click({ $t = @(Get-SelectedRows); if ($t.Count -gt 0) { Start-OpenChat $t[0] } })
@@ -1502,7 +1655,7 @@ function Start-Gui {
     })
     $form.Add_KeyDown({
         param($sender, $e)
-        if ($e.KeyCode -eq 'F5') { Update-View; $e.Handled = $true }
+        if ($e.KeyCode -eq 'F5') { Update-View; Update-Jobs; $e.Handled = $true }
         elseif ($e.KeyCode -eq 'Delete' -and $lv.Focused) { Invoke-EndTask $false; $e.Handled = $true }
         elseif ($e.KeyCode -eq 'A' -and $e.Control -and $lv.Focused) { foreach ($it in $lv.Items) { $it.Selected = $true }; $e.Handled = $true }
     })
@@ -1510,6 +1663,7 @@ function Start-Gui {
 
     $form.Add_Shown({
         Set-AppTheme $script:Dark        # now that every control has a window handle, apply the native dark styles too
+        Update-Jobs
         Update-View; Wait-Scan           # first sample
         if ($global:ClaudeManagerTestHook) {      # lets a test script drive the real window (not used in normal runs)
             Start-Sleep -Milliseconds 900
@@ -1532,10 +1686,11 @@ function Start-Gui {
             $timer.Interval = 1000       # quick second sample so CPU % shows up, then the normal interval
             $timer.Start()
             $poll.Start()
+            $jobTimer.Start()
         }
     })
     $form.Add_FormClosed({
-        $timer.Stop(); $poll.Stop()
+        $timer.Stop(); $poll.Stop(); $jobTimer.Stop()
         foreach ($x in @($script:ScanPs, $script:ActPs)) { try { $x.Stop(); $x.Runspace.Close() } catch { } }
     })
 
@@ -1551,5 +1706,5 @@ function Start-Gui {
 # ---------------------------------------------------------------- entry point
 # (skipped when the file is dot-sourced or loaded as a library, so the functions above can be reused and tested)
 if (-not $global:ClaudeManagerLibraryOnly -and $MyInvocation.InvocationName -ne '.') {
-    if ($List) { Show-List } else { Start-Gui }
+    if ($Jobs) { Show-Jobs } elseif ($List) { Show-List } else { Start-Gui }
 }
