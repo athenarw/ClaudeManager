@@ -24,7 +24,7 @@ Every agent and script row has an **Open chat** button that jumps to the chat ru
 - **Claude desktop app:** brings the app forward and clicks the chat in its sidebar using Windows UI Automation. For Claude Code sessions it switches the app to the Code view first. If it can't find the entry, it just brings the app forward and says so in the status bar.
 - **Terminal / CLI:** brings forward the terminal window the agent runs in.
 
-Scripts open the chat of the agent that started them. Chat names come from the desktop app's own session records, which are only read, never changed.
+Scripts open the chat of the agent that started them. Chat names come from the desktop app's own session records and, for VS Code chats, from the Claude Code session transcript in `%USERPROFILE%\.claude\projects` (or `%CLAUDE_CONFIG_DIR%`). Both are only read, never changed.
 
 ## Jobs panel (optional)
 

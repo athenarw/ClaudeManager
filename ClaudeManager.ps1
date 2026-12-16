@@ -568,6 +568,56 @@ function Get-DesktopSessionIndex {
     return $idx
 }
 
+# Title of a Claude Code session from its transcript, <config dir>\projects\<project>\<session id>.jsonl, where the config
+# dir is %CLAUDE_CONFIG_DIR% or %USERPROFILE%\.claude. The transcript re-records the title ("custom-title" / "agent-name"
+# lines) as it goes, so only its last 1 MB is read; failing that, <session id>\custom-title.json beside it, then the
+# first prompt. Cached per file until it changes. Returns '' when nothing is found.
+$script:CliTitleCache = @{}
+function Get-CliSessionTitle {
+    param([string]$Id)
+    if ($Id -notmatch '^[0-9a-fA-F-]{36}$') { return '' }
+    $base = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.claude' }
+    $f = @(Get-ChildItem -Path (Join-Path (Join-Path $base 'projects') "*\$Id.jsonl") -File -ErrorAction SilentlyContinue |
+           Sort-Object LastWriteTimeUtc -Descending) | Select-Object -First 1
+    if (-not $f) { return '' }
+    $c = $script:CliTitleCache[$f.FullName]
+    if ($c -and $c.Stamp -eq $f.LastWriteTimeUtc.Ticks -and $c.Len -eq $f.Length) { return $c.Title }
+    $title = ''
+    try {
+        $fs = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')
+        try {
+            $n = [Math]::Min($fs.Length, 1MB)
+            [void]$fs.Seek(-$n, 'End')
+            $buf = New-Object byte[] $n
+            [void]$fs.Read($buf, 0, $n)
+            $tail = [Text.Encoding]::UTF8.GetString($buf)
+        } finally { $fs.Dispose() }
+        $m = [regex]::Matches($tail, '"(?:customTitle|agentName)"\s*:\s*"((?:[^"\\]|\\.)*)"')
+        if ($m.Count -gt 0) { $title = [regex]::Unescape($m[$m.Count - 1].Groups[1].Value) }
+        if (-not $title) {
+            $ct = Join-Path $f.DirectoryName "$Id\custom-title.json"
+            if (Test-Path -LiteralPath $ct) { $title = [string]([IO.File]::ReadAllText($ct) | ConvertFrom-Json).customTitle }
+        }
+        if (-not $title) {
+            # first real prompt: the first "user" line whose text isn't a <command> / <system> wrapper
+            $sr = New-Object IO.StreamReader($f.FullName, [Text.Encoding]::UTF8)
+            try {
+                for ($i = 0; $i -lt 400 -and -not $sr.EndOfStream -and -not $title; $i++) {
+                    $line = $sr.ReadLine()
+                    if ($line -notmatch '"type"\s*:\s*"user"') { continue }
+                    try { $o = $line | ConvertFrom-Json } catch { continue }
+                    $content = $o.message.content
+                    $text = if ($content -is [string]) { $content } else { (@($content | Where-Object { $_.type -eq 'text' } | ForEach-Object { $_.text }) -join ' ') }
+                    $text = ($text -replace '\s+', ' ').Trim()
+                    if ($text -and $text -notmatch '^<') { $title = if ($text.Length -gt 60) { $text.Substring(0, 57) + '...' } else { $text } }
+                }
+            } finally { $sr.Dispose() }
+        }
+    } catch { }
+    $script:CliTitleCache[$f.FullName] = @{ Stamp = $f.LastWriteTimeUtc.Ticks; Len = $f.Length; Title = $title }
+    return $title
+}
+
 # Which chat is this agent running? Kind: vscode | desktop | terminal.
 function Resolve-AgentChat {
     param($Proc, $ParentProc)
@@ -575,11 +625,12 @@ function Resolve-AgentChat {
     $key = '{0}|{1}' -f $id, $(if ($Proc.CreationDate) { $Proc.CreationDate.Ticks } else { 0 })
     $e = $script:EnvCache[$key]
     if (-not $e) {
-        $e = @{ Entry = ''; Host = '' }
+        $e = @{ Entry = ''; Host = ''; Session = '' }
         try {
-            $env = [ClaudeManager.UI.ProcInfo]::ReadEnv($id, [string[]]@('CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_HOST_SESSION_ID'))
+            $env = [ClaudeManager.UI.ProcInfo]::ReadEnv($id, [string[]]@('CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_HOST_SESSION_ID', 'CLAUDE_CODE_SESSION_ID'))
             if ($env.ContainsKey('CLAUDE_CODE_ENTRYPOINT'))       { $e.Entry = [string]$env['CLAUDE_CODE_ENTRYPOINT'] }
             if ($env.ContainsKey('CLAUDE_CODE_HOST_SESSION_ID'))  { $e.Host  = [string]$env['CLAUDE_CODE_HOST_SESSION_ID'] }
+            if ($env.ContainsKey('CLAUDE_CODE_SESSION_ID'))       { $e.Session = [string]$env['CLAUDE_CODE_SESSION_ID'] }
         } catch { }
         $script:EnvCache[$key] = $e
     }
@@ -590,8 +641,10 @@ function Resolve-AgentChat {
         (([string]$ParentProc.ExecutablePath) -match $script:DesktopRx -or ([string]$ParentProc.CommandLine) -match $script:DesktopArgRx)
 
     if ($e.Entry -match 'vscode' -or $path -match 'extensions[\\/]anthropic\.claude-code') {
-        $short = if ($resume) { $resume.Substring(0, 8) } else { '' }
-        return [pscustomobject]@{ Kind = 'vscode'; Id = $resume; Label = 'VS Code extension'; Title = $(if ($short) { "VS Code chat $short" } else { 'VS Code chat' }) }
+        $sid = if ($resume) { $resume } else { $e.Session }
+        $title = Get-CliSessionTitle $sid
+        if (-not $title) { $title = $(if ($sid) { 'VS Code chat ' + $sid.Substring(0, [Math]::Min(8, $sid.Length)) } else { 'VS Code chat' }) }
+        return [pscustomobject]@{ Kind = 'vscode'; Id = $sid; Label = 'VS Code extension'; Title = $title }
     }
     if ($e.Entry -match 'desktop' -or $e.Entry -eq 'local-agent' -or $e.Host -or $parentIsDesktop) {
         $title = ''; $mode = ''; $id = $e.Host
